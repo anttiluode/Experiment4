@@ -97,13 +97,35 @@ A useful first comparison is real versus shuffled versus blind, using identical 
 ## Limitations and status
 
 - Experiment4 has been committed but has not yet been runtime-tested.
-- The early lens uses three short contexts and final-token logit gradients, not the full paper's averaged Jacobian methodology. Multi-token anchors are approximated by their final token.
+- The early lens uses three short contexts and final-token logit gradients, not the full paper's averaged Jacobian methodology. Only labels that encode as one space-prefixed Qwen token are used.
 - Layer 4 and the novelty threshold are experimental defaults, not measured optimal choices.
 - The novelty gate is external code, not a discovered native attention mechanism. Injection affects all token positions during a gated forward pass.
 - Exact lookahead uses the renderer; it is not evidence of learned motor prediction. The inherited learned-lookahead option is not a validated alternative.
 - Text context still supplies explicit relative position and visibility of the other explorer, including information unavailable from pixels alone. Blind mode is therefore not total sensory deprivation.
 - The layer-15 gist and anchor readout are proxies for workspace content, not proof of consciousness.
 - SDXL conditioning alignment is experimental, not a validated diffusion Jacobian lens. GPU memory use and first-generation behavior remain to be tested.
+
+## Testing the connections
+
+Run from the repository root with the usual photos installed. Use a fresh world directory for each comparison.
+
+```powershell
+python3.13 live.py --world audit --no-radar --paint-pairs
+```
+
+- By default the prompt includes the partner's distance, bearing and pixel visibility. `--no-radar` removes those readings and automatic approach. Both agents still get their last movement and nearby speech. Manual approach, collision checks and proximity-based hearing still use geometry. The map is for the human observer.
+- Auto paint makes painting eligible after cooldown. The vote with the largest log-odds lift above 0.35 wins unless manually overridden. Successful paintings in `audit/paint.jsonl` record the source, seed, thought and votes. With pairs enabled, each success costs an additional generation. Compare `audit/pairs/` images made with identical gist and seed under real and shuffled conditioning. Only the selected image enters the world. Judge concept matches blind across multiple pairs. Different pixels alone establish little.
+- The display shows current visibility after movement. Check `before` in `live_log.jsonl` for the decision-time reading. Thought associations come from Qwen and can reflect recent dialogue. A speech candidate can be dropped as a duplicate.
+
+### Can a photograph change the right word?
+
+Put independent photos outside the gallery in a folder named `probe_photos`. Name files by ImageNet label with an optional underscore suffix, e.g. `guitar_01.jpg`. Run with an empty folder first to list supported labels. Use several classes and several different images per class.
+
+```powershell
+python3.13 live.py --probe probe_photos --world test1 --seed 1
+```
+
+The probe excludes these label names from both bridge fits. It forces a single visual injection relative to the room mean under a fixed prompt. It saves changes from the no-injection logits to `test1/probe.json` and exits before loading SDXL. For each label, compare its logit change on matching images with its change on all other images. The reported score averages these differences across labels. Look for positive real scores consistently above shuffled across seeds and new photos. This tests immediate word evidence only. Related labels can remain in training, and free speech and navigation require separate tests.
 
 ## Related projects
 
