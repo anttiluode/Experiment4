@@ -81,24 +81,28 @@ class Room:
         if self.can_move(candidate):
             self.pose=candidate
 
-    def frame(self, pose=None):
+    def frame(self, pose=None, *, ids=False):
         pose = self.pose if pose is None else pose
         im = Image.new("RGB", (224, 224), (125, 155, 175))
         d = ImageDraw.Draw(im)
         d.rectangle((0, 112, 224, 224), fill=(115, 105, 90))
+        if ids: im = Image.new("I", (224,224), -1)
         x, z, y = pose
         c, s = math.cos(y), math.sin(y)
         visible = []
-        for X, Z, p in self.objects:
+        for index,(X, Z, p) in enumerate(self.objects):
             dx, dz = X - x, Z - z
             u, v = c * dx - s * dz, s * dx + c * dz
             if v > 0.25:
-                visible.append((v, u, p))
-        for v, u, p in sorted(visible, key=lambda t: -t[0]):
-            size = min(300, int(130 / v))
+                visible.append((v, u, p, index))
+        for v, u, p, index in sorted(visible, key=lambda t: -t[0]):
+            size = max(1, min(300, int(130 / v)))
             left = int(112 + 115 * u / v - size / 2)
             top = 112 - size // 2
             if left < 224 and left + size > 0:
+                if ids:
+                    im.paste(index, (left, top, left+size, top+size))
+                    continue
                 im.paste(p.resize((size, size)), (left, top))
         return im
 
@@ -202,6 +206,9 @@ def main():
     p.add_argument("--no-paint", action="store_true")
     p.add_argument("--max_canvases", type=int, default=100)
     p.add_argument("--paint_cooldown", type=float, default=60)
+    p.add_argument("--no-radar",action="store_true",help="Omit partner telemetry from language and action availability")
+    p.add_argument("--paint-pairs",action="store_true",help="Save same-seed control outside the gallery")
+    p.add_argument("--probe",metavar="DIR",help="Evaluate labeled images and exit")
     a = p.parse_args()
 
     torch.manual_seed(a.seed)
@@ -281,7 +288,7 @@ def main():
     for i, label in eye.model.config.id2label.items():
         for w in label.lower().split(","):
             w = w.strip()
-            if w.isalpha() and w in brain.reader.index and w not in pairs:
+            if w.isalpha() and len(brain.tok.encode(" "+w,add_special_tokens=False))==1 and w in brain.reader.index and w not in pairs:
                 pairs[w] = int(i)
                 break
     words = list(pairs)
@@ -294,7 +301,7 @@ def main():
     early_rows=[]
     for prompt in ("The object is", "I noticed something", "There is a picture of"):
         t=brain.tok(prompt,return_tensors="pt").input_ids.to(a.device)
-        with torch.no_grad(): h=brain.model.model(input_ids=t,output_hidden_states=True,use_cache=False).hidden_states[a.sensory_layer+1].detach()
+        with torch.no_grad(): h=brain.model.model(input_ids=t,output_hidden_states=True,use_cache=False).hidden_states[a.sensory_layer].detach()
         delta=torch.zeros(h.shape[-1],device=a.device,dtype=h.dtype,requires_grad=True)
         def early_hook(mod,args,o): return replace_out(o,out_tensor(o)+delta)
         handle=resid_module(brain.model,a.sensory_layer).register_forward_hook(early_hook)
@@ -310,6 +317,15 @@ def main():
     ix = torch.randperm(len(words), device=a.device)
     cut = int(0.8 * len(words))
     tr, te = ix[:cut], ix[cut:]
+    if a.probe:
+        files=sorted(f for f in Path(a.probe).iterdir() if f.suffix.lower() in (".png",".jpg",".jpeg",".webp"))
+        labels=[f.stem.split("_")[0].lower() for f in files]
+        unknown=set(labels)-set(words)
+        if unknown or len(set(labels))<2:
+            raise SystemExit(f"Need at least two distinct supported labels. Unknown {unknown}. Available: "+", ".join(words))
+        held=set(labels)
+        tr,te=[torch.tensor([i for i,w in enumerate(words) if (w in held)==flag],device=a.device) for flag in (False,True)]
+        if len(tr)<20: raise SystemExit("Leave at least 20 anchors for training")
     R = fit(Q[tr], V[tr])
     S = fit(Q[tr], V[tr[torch.randperm(len(tr), device=a.device)]])
     ER=fit(E[tr],V[tr]); ES=fit(E[tr],V[tr[torch.randperm(len(tr),device=a.device)]])
@@ -331,6 +347,37 @@ def main():
         heldout_shuffled=round(bridge_score(S), 4),
     )
     print(metrics, flush=True)
+
+    if a.probe:
+        # Compare correct labels with other images under exactly the same text.
+        t=brain.tok("This photograph shows a",return_tensors="pt").input_ids.to(a.device)
+        @torch.no_grad()
+        def read(push=None):
+            def hook(mod,args,o): return replace_out(o,out_tensor(o)+push.to(out_tensor(o)))
+            handle=resid_module(brain.model,a.sensory_layer).register_forward_hook(hook) if push is not None else None
+            try: return brain.model(input_ids=t,use_cache=False).logits[0,-1,token_ids].float()
+            finally:
+                if handle: handle.remove()
+        base=read()
+        rows=[]
+        for f,label in zip(files,labels):
+            v=eye.encode(Image.open(f).convert("RGB").resize((224,224)))
+            row={"file":f.name,"label":label}
+            for name,matrix in (("real",ER),("shuffled",ES)):
+                diff=read(unit((v-center)@matrix.T)*float(brain.hbar)*a.eye_gain)-base
+                row[name]={w:float(diff[words.index(w)]) for w in sorted(held)}
+            rows.append(row)
+        for name in ("real","shuffled"):
+            margins=[]
+            for w in sorted(held):
+                same=[r[name][w] for r in rows if r["label"]==w]
+                other=[r[name][w] for r in rows if r["label"]!=w]
+                margins.append(float(np.mean(same)-np.mean(other)))
+            metrics[name+"_matched_minus_other"]=float(np.mean(margins))
+        result=dict(metrics=metrics,rows=rows,seed=a.seed,gain=a.eye_gain)
+        (world/"probe.json").write_text(json.dumps(result,indent=2))
+        print(metrics)
+        return
 
     painter = None if a.no_paint else Painter(brain, words, a.device)
     if painter: metrics["sdxl_alignment"] = painter.metrics
@@ -371,23 +418,25 @@ def main():
         direction="ahead" if abs(bearing)<.35 else "behind" if abs(bearing)>2.35 else "right" if bearing>0 else "left"
         depth=math.sin(y)*dx+math.cos(y)*dz
         u=math.cos(y)*dx-math.sin(y)*dz
-        visible=bool(depth>.25 and abs(u/depth)<1.)
+        visible=bool((view(m,other,pose,ids=True)==len(room.objects)).any())
         return dict(distance=round(dist,2),bearing=round(math.degrees(bearing),1),direction=direction,visible=visible)
-    def view(m,other,pose=None):
+    def view(m,other,pose=None,ids=False):
         # Render the other body using the same perspective and depth sorting as paintings.
         room.objects.append((*other.pose[:2],sprites[other.name]))
-        try: return room.frame(m.pose if pose is None else pose)
+        try:
+            im=room.frame(m.pose if pose is None else pose,ids=ids)
+            return np.asarray(im) if ids else im
         finally: room.objects.pop()
     def safe(m,other,pose):
         room.pose=m.pose
         return room.can_move(pose) and np.linalg.norm(pose[:2]-other.pose[:2])>=.65
     def context(m,other):
         q=sense(m,other)
-        return (f"I am explorer {m.name} in a shared gallery. Explorer {other.name} is "
-                f"{q['distance']:.1f} world units away, {q['direction']} "
-                f"({q['bearing']:.0f} degrees relative to my facing), "
-                + ("in my view." if q["visible"] else "outside my view.")
-                + " My recent private thoughts: "+" ".join(m.history[-2:])
+        info="" if a.no_radar else (f"Instrument reading for {other.name}: {q['distance']:.1f} units, "
+                f"{q['direction']} ({q['bearing']:.0f} degrees), "
+                + ("visible." if q["visible"] else "not visible."))
+        return (f"I am {m.name}. My last movement was {m.action}. "
+                + info + " My recent private thoughts: "+" ".join(m.history[-2:])
                 + "\nRecent heard speech: "+" | ".join(m.inbox[-4:])
                 + "\n"+m.nudge)
     @torch.no_grad()
@@ -475,6 +524,7 @@ def main():
                     m.vote_mean.clear(); m.last_mode=mode
                 if m.intent=="approach" and sense(m,other)["distance"]<=1.8:
                     m.intent="stay"
+                before=sense(m,other); choice=None; utterance=None
                 im=view(m,other); v=eye.encode(im)
                 M=S if mode=="shuffled" else R
                 residual=v-(m.expected if m.expected is not None else center)
@@ -492,7 +542,7 @@ def main():
                     m.goal=unit((unit(m.gist)-qm)@M)
                     m.seeing=[words[k] for k in (unit(Q)@unit(m.gist)).topk(5).indices.tolist()]
                     options=["stay","roam"]
-                    if sense(m,other)["distance"]>1.8: options.append("approach")
+                    if not a.no_radar and sense(m,other)["distance"]>1.8: options.append("approach")
                     now=time.monotonic()
                     if auto_speech and now-m.last_speech>15: options.append("speak")
                     if painter and auto_paint and now-m.last_paint>=a.paint_cooldown: options.extend(["paint","repaint"])
@@ -508,7 +558,7 @@ def main():
                     if choice=="approach" and sense(m,other)["distance"]<=1.8: choice="stay"
                     if choice in ("stay","roam","approach"): m.intent=choice
                     if choice=="speak" and mode!="zero":
-                        utterance,_=generate(context(m,other)+"\nMy thought: "+m.thought+"\nWhat I say aloud to "+other.name+":",push,48)
+                        utterance,_=generate(context(m,other)+"\nSpeak one short sentence to "+other.name+". Report only what you know or ask a question. No stage directions.\nI say:",push,48)
                         utterance=utterance.split("\n")[0].split("What I say")[0].split("My next private thought:")[0].strip()[:400]
                         distance=sense(m,other)["distance"]; heard=distance<=8
                         if utterance and not any(line["text"].casefold()==utterance.casefold() for line in speech[-8:]):
@@ -525,20 +575,32 @@ def main():
                                     idx=len(room.objects); placement=(X,Z); break
                         elif choice=="repaint":
                             candidates=[]
+                            pixels=view(m,other,ids=True)
                             for k,(X,Z,_) in enumerate(room.objects):
                                 dx,dz=X-x,Z-z; u=math.cos(y)*dx-math.sin(y)*dz; depth=math.sin(y)*dx+math.cos(y)*dz
-                                if depth>.25 and abs(u/depth)<.8: candidates.append((abs(u/depth),k))
+                                if depth>.25 and abs(u/depth)<.8 and (pixels==k).any(): candidates.append((abs(u/depth),k))
                             if candidates: idx=min(candidates)[1]
                         if idx is not None:
                             with lock: state["status"]=m.name+" is painting..."
                             try:
-                                picture=painter.paint(m.gist,mode=="shuffled",a.seed+paint_count); paint_count+=1
+                                seed=a.seed+paint_count
+                                picture=painter.paint(m.gist,mode=="shuffled",seed); paint_count+=1
                                 picture.save(world/f"canvas_{idx}.png")
                                 if placement: room.objects.append((*placement,picture))
                                 else: room.objects[idx]=(*room.objects[idx][:2],picture)
                                 (world/"positions.json").write_text(json.dumps([[X,Z] for X,Z,_ in room.objects]))
-                                with (world/"paint.jsonl").open("a") as f: f.write(json.dumps(dict(agent=m.name,canvas=idx,action=choice,mode=mode))+"\n")
+                                with (world/"paint.jsonl").open("a") as f: f.write(json.dumps(dict(agent=m.name,canvas=idx,action=choice,mode=mode,
+                                    tick=tick,seed=seed,source="manual" if cmd.get("action") else "vote",
+                                    vote=m.vote,lift=m.lift,thought=m.thought,gate=m.gate))+"\n")
                                 with lock: state["status"]=m.name+" painted canvas "+str(idx)
+                                if a.paint_pairs:
+                                    try:
+                                        folder=world/"pairs"; folder.mkdir(exist_ok=True)
+                                        tag="shuffled" if mode=="shuffled" else "real"
+                                        alt="real" if tag=="shuffled" else "shuffled"
+                                        picture.save(folder/f"{paint_count}_{tag}.png")
+                                        painter.paint(m.gist,alt=="shuffled",seed).save(folder/f"{paint_count}_{alt}.png")
+                                    except Exception as err: print("Control failed:",err,flush=True)
                             except Exception as e:
                                 with lock: state["status"]="Paint failed: "+str(e)
                         else:
@@ -575,7 +637,7 @@ def main():
                 with lock:
                     state.update(agents=snapshot(),speech=speech,objects=[[X,Z] for X,Z,_ in room.objects],step=tick)
                 with open("live_log.jsonl","a",encoding="utf8") as f:
-                    f.write(json.dumps(dict(tick=tick,agent=m.name,pose=m.pose.tolist(),sense=sense(m,other),thought=m.thought,action=m.action,intent=m.intent,vote=m.vote,mode=mode,novelty=m.novelty,gate=m.gate,seeing=m.seeing,motor_scores=m.motor_scores))+"\n")
+                    f.write(json.dumps(dict(tick=tick,agent=m.name,before=before,radar=not a.no_radar,choice=choice,lift=m.lift,speech_candidate=utterance,pose=m.pose.tolist(),sense=sense(m,other),thought=m.thought,action=m.action,intent=m.intent,vote=m.vote,mode=mode,novelty=m.novelty,gate=m.gate,seeing=m.seeing,motor_scores=m.motor_scores))+"\n")
             tick+=1; time.sleep(.15)
     except KeyboardInterrupt: pass
     finally: server.shutdown(); server.server_close()
