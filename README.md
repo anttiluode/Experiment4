@@ -1,5 +1,7 @@
 # Experiment4 — Sensory, workspace and motor loops
 
+Edit: Astra 6.3 fixed some shortcuts chat insta had taken. 
+
 Two embodied explorers share a persistent gallery, see pictures and each other, move, think privately, speak and optionally create paintings. They share one frozen Qwen3-1.7B model but maintain separate runtime histories, goals, fatigue and intentions.
 
 Experiment4 extends [Experiment3](https://github.com/anttiluode/Experiment3) by separating sensory entry, workspace processing and motor selection, inspired by Figure 2 of [Gurnee et al., J-space study](https://arxiv.org/abs/2607.15495) and the [Platonic Representation Hypothesis in Jacobian-Space](https://arxiv.org/abs/2611.33304).
